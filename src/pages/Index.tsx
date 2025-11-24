@@ -1,20 +1,33 @@
-import { useState } from 'react';
-import { Sparkles, Loader2 } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Sparkles, Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { FileUpload } from '@/components/FileUpload';
 import { DocumentText } from '@/components/DocumentText';
 import { SummaryCard } from '@/components/SummaryCard';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { toast } from 'sonner';
-import { readDocumentFile, validateFileSize } from '@/lib/fileReader';
-import { generateMockSummary, SummaryResult } from '@/lib/mockSummarizer';
+import { validateFileSize } from '@/lib/fileReader';
+import { uploadDocument, getDocumentStatus, subscribeToDocumentStatus, DocumentResponse } from '@/lib/api';
 
 const Index = () => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [documentText, setDocumentText] = useState<string>('');
-  const [fileName, setFileName] = useState<string>('');
-  const [isExtracting, setIsExtracting] = useState(false);
-  const [isSummarizing, setIsSummarizing] = useState(false);
-  const [summaryResult, setSummaryResult] = useState<SummaryResult | null>(null);
+  const [document, setDocument] = useState<DocumentResponse | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+      }
+      if (pollingIntervalRef.current) {
+        clearInterval(pollingIntervalRef.current);
+      }
+    };
+  }, []);
 
   const handleFileSelect = async (file: File) => {
     // Validate file size
@@ -24,47 +37,140 @@ const Index = () => {
     }
 
     setSelectedFile(file);
-    setDocumentText('');
-    setSummaryResult(null);
-    setIsExtracting(true);
+    setDocument(null);
+    setIsUploading(true);
 
     try {
-      const result = await readDocumentFile(file);
-      setDocumentText(result.text);
-      setFileName(result.fileName);
-      toast.success('Document loaded successfully!');
+      // Upload file to backend
+      const uploadResponse = await uploadDocument(file);
+      toast.success('File uploaded successfully! Processing started...');
+
+      // Start polling or SSE for status updates
+      startStatusTracking(uploadResponse.id);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Failed to read document');
+      toast.error(error instanceof Error ? error.message : 'Failed to upload document');
       setSelectedFile(null);
     } finally {
-      setIsExtracting(false);
+      setIsUploading(false);
+    }
+  };
+
+  const startStatusTracking = (documentId: number) => {
+    // Try SSE first, fallback to polling
+    try {
+      const eventSource = subscribeToDocumentStatus(
+        documentId,
+        (updatedDocument) => {
+          setDocument(updatedDocument);
+          setIsProcessing(updatedDocument.status !== 'DONE' && updatedDocument.status !== 'ERROR');
+
+          if (updatedDocument.status === 'DONE') {
+            toast.success('Summary generated successfully!');
+            setIsProcessing(false);
+          } else if (updatedDocument.status === 'ERROR') {
+            toast.error(updatedDocument.errorMessage || 'Processing failed');
+            setIsProcessing(false);
+          }
+        },
+        (error) => {
+          console.error('SSE error:', error);
+          // Fallback to polling if SSE fails
+          startPolling(documentId);
+        }
+      );
+      eventSourceRef.current = eventSource;
+    } catch (error) {
+      // Fallback to polling if SSE is not supported
+      startPolling(documentId);
+    }
+  };
+
+  const startPolling = (documentId: number) => {
+    // Clear any existing polling
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+    }
+
+    // Initial fetch
+    fetchStatus(documentId);
+
+    // Set up polling interval
+    pollingIntervalRef.current = setInterval(() => {
+      fetchStatus(documentId);
+    }, 2000);
+  };
+
+  const fetchStatus = async (documentId: number) => {
+    try {
+      const updatedDocument = await getDocumentStatus(documentId);
+      setDocument(updatedDocument);
+      setIsProcessing(updatedDocument.status !== 'DONE' && updatedDocument.status !== 'ERROR');
+
+      if (updatedDocument.status === 'DONE') {
+        toast.success('Summary generated successfully!');
+        setIsProcessing(false);
+        if (pollingIntervalRef.current) {
+          clearInterval(pollingIntervalRef.current);
+          pollingIntervalRef.current = null;
+        }
+      } else if (updatedDocument.status === 'ERROR') {
+        toast.error(updatedDocument.errorMessage || 'Processing failed');
+        setIsProcessing(false);
+        if (pollingIntervalRef.current) {
+          clearInterval(pollingIntervalRef.current);
+          pollingIntervalRef.current = null;
+        }
+      }
+    } catch (error) {
+      console.error('Error fetching status:', error);
     }
   };
 
   const handleClearFile = () => {
-    setSelectedFile(null);
-    setDocumentText('');
-    setFileName('');
-    setSummaryResult(null);
-  };
-
-  const handleSummarize = async () => {
-    if (!documentText || documentText.trim().length === 0) {
-      toast.error('No document text to summarize');
-      return;
+    // Cleanup
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+      pollingIntervalRef.current = null;
     }
 
-    setIsSummarizing(true);
-    setSummaryResult(null);
+    setSelectedFile(null);
+    setDocument(null);
+    setIsProcessing(false);
+  };
 
-    try {
-      const result = await generateMockSummary(documentText);
-      setSummaryResult(result);
-      toast.success('Summary generated successfully!');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Failed to generate summary');
-    } finally {
-      setIsSummarizing(false);
+  const getStatusMessage = () => {
+    if (!document) return null;
+
+    switch (document.status) {
+      case 'UPLOADED':
+        return 'File uploaded, starting processing...';
+      case 'EXTRACTING':
+        return 'Extracting text from document...';
+      case 'SUMMARIZING':
+        return 'Generating AI summary...';
+      case 'DONE':
+        return 'Processing completed!';
+      case 'ERROR':
+        return 'Processing failed';
+      default:
+        return 'Processing...';
+    }
+  };
+
+  const getStatusIcon = () => {
+    if (!document) return null;
+
+    switch (document.status) {
+      case 'DONE':
+        return <CheckCircle2 className="w-5 h-5 text-green-500" />;
+      case 'ERROR':
+        return <AlertCircle className="w-5 h-5 text-red-500" />;
+      default:
+        return <Loader2 className="w-5 h-5 animate-spin text-primary" />;
     }
   };
 
@@ -96,61 +202,61 @@ const Index = () => {
               onFileSelect={handleFileSelect}
               selectedFile={selectedFile}
               onClear={handleClearFile}
-              isProcessing={isExtracting || isSummarizing}
+              isProcessing={isUploading || isProcessing}
             />
           </section>
 
+          {/* Status Alert */}
+          {document && document.status !== 'DONE' && (
+            <Alert className="animate-fade-in">
+              <div className="flex items-center gap-2">
+                {getStatusIcon()}
+                <AlertDescription className="flex-1">
+                  {getStatusMessage()}
+                </AlertDescription>
+              </div>
+            </Alert>
+          )}
+
+          {/* Error Alert */}
+          {document && document.status === 'ERROR' && document.errorMessage && (
+            <Alert variant="destructive" className="animate-fade-in">
+              <AlertCircle className="w-4 h-4" />
+              <AlertDescription>
+                {document.errorMessage}
+              </AlertDescription>
+            </Alert>
+          )}
+
           {/* Loading State */}
-          {isExtracting && (
+          {(isUploading || (isProcessing && !document)) && (
             <div className="flex items-center justify-center py-12 animate-fade-in">
               <div className="text-center">
                 <Loader2 className="w-12 h-12 text-primary animate-spin mx-auto mb-4" />
-                <p className="text-lg font-medium text-foreground">Extracting document text...</p>
+                <p className="text-lg font-medium text-foreground">
+                  {isUploading ? 'Uploading document...' : 'Processing document...'}
+                </p>
                 <p className="text-sm text-muted-foreground">This may take a moment</p>
               </div>
             </div>
           )}
 
           {/* Document Text Display */}
-          {documentText && !isExtracting && (
-            <>
-              <section>
-                <DocumentText text={documentText} fileName={fileName} />
-              </section>
-
-              {/* Summarize Button */}
-              <section className="flex justify-center">
-                <Button
-                  onClick={handleSummarize}
-                  disabled={isSummarizing}
-                  size="lg"
-                  className="gradient-hero text-white font-semibold px-8 py-6 text-lg shadow-soft hover:shadow-hover transition-smooth"
-                >
-                  {isSummarizing ? (
-                    <>
-                      <Loader2 className="w-5 h-5 mr-2 animate-spin" />
-                      Generating Summary...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-5 h-5 mr-2" />
-                      Summarize Document
-                    </>
-                  )}
-                </Button>
-              </section>
-            </>
+          {document && document.status === 'DONE' && document.extractedText && (
+            <section>
+              <DocumentText text={document.extractedText} fileName={document.fileName} />
+            </section>
           )}
 
           {/* Summary Result */}
-          {summaryResult && (
+          {document && document.status === 'DONE' && document.summary && (
             <section>
-              <SummaryCard summaryResult={summaryResult} />
+              <SummaryCard document={document} />
             </section>
           )}
 
           {/* Empty State */}
-          {!selectedFile && !isExtracting && (
+          {!selectedFile && !isUploading && !isProcessing && (
             <div className="text-center py-12 animate-fade-in">
               <div className="inline-flex p-4 rounded-full bg-muted mb-4">
                 <Sparkles className="w-8 h-8 text-muted-foreground" />
@@ -171,10 +277,10 @@ const Index = () => {
       <footer className="border-t border-border mt-20 py-8">
         <div className="container max-w-5xl mx-auto px-4 text-center text-sm text-muted-foreground">
           <p>
-            AI Document Summarizer · Powered by React & Tailwind CSS
+            AI Document Summarizer · Powered by React & Spring Boot
           </p>
           <p className="mt-2">
-            Frontend-only demo with simulated document processing
+            Backend API integration with real-time status tracking
           </p>
         </div>
       </footer>
